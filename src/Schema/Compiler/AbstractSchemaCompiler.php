@@ -21,6 +21,10 @@ use Atom\Sql\Command;
 
 abstract class AbstractSchemaCompiler implements SchemaCompilerInterface
 {
+    protected const string ADD_COLUMN = " ADD COLUMN ";
+    protected const string DROP_COLUMN = " DROP COLUMN ";
+    protected const bool UNIQUE_AS_CONSTRAINT = false;
+
     public function compile(Schema $schema): SchemaPlan
     {
         $plan = new SchemaPlan();
@@ -49,7 +53,7 @@ abstract class AbstractSchemaCompiler implements SchemaCompilerInterface
         return match (true) {
             $operation instanceof AddTableOperation => [$this->compileCreateTable($operation->table)],
             $operation instanceof AlterTableOperation => $this->compileAlterTable($operation->table),
-            $operation instanceof DropTableOperation => [$this->command("DROP TABLE " . $this->name($operation->table))],
+            $operation instanceof DropTableOperation => [$this->command("DROP TABLE " . $this->tableName($operation->table))],
             $operation instanceof StatementOperation => [$this->command($operation->sql)],
             default => [],
         };
@@ -62,11 +66,9 @@ abstract class AbstractSchemaCompiler implements SchemaCompilerInterface
             $table->columns()
         );
 
-        foreach ($table->foreignKeys() as $foreignKey) {
-            $columns[] = $this->compileForeignKey($foreignKey);
-        }
+        array_push($columns, ...$this->compileConstraints($table));
 
-        return $this->command("CREATE TABLE " . $this->name($table->name) . " (" . implode(", ", $columns) . ")");
+        return $this->command("CREATE TABLE " . $this->tableName($table->name) . " (" . implode(", ", $columns) . ")");
     }
 
     /**
@@ -78,23 +80,50 @@ abstract class AbstractSchemaCompiler implements SchemaCompilerInterface
 
         foreach ($table->columns() as $column) {
             $commands[] = $this->command(
-                "ALTER TABLE " . $this->name($table->name) . " ADD COLUMN " . $this->compileColumn($column, false)
+                "ALTER TABLE " . $this->tableName($table->name) . static::ADD_COLUMN . $this->compileColumn($column, false)
             );
         }
 
-        foreach ($table->foreignKeys() as $foreignKey) {
+        foreach ($this->compileConstraints($table) as $constraint) {
             $commands[] = $this->command(
-                "ALTER TABLE " . $this->name($table->name) . " ADD " . $this->compileForeignKey($foreignKey)
+                "ALTER TABLE " . $this->tableName($table->name) . " ADD " . $constraint
             );
         }
 
         foreach ($table->droppedColumns() as $column) {
-            $commands[] = $this->command(
-                "ALTER TABLE " . $this->name($table->name) . " DROP COLUMN " . $this->name($column)
-            );
+            $commands[] = $this->dropColumn($table->name, $column);
         }
 
         return $commands;
+    }
+
+    protected function dropColumn(string $table, string $column): Command
+    {
+        return $this->command("ALTER TABLE " . $this->tableName($table) . static::DROP_COLUMN . $this->name($column));
+    }
+
+    protected function tableName(string $name): string
+    {
+        return $this->name($name);
+    }
+
+    /** @return list<string> */
+    private function compileConstraints(Table $table): array
+    {
+        $constraints = [];
+        if (static::UNIQUE_AS_CONSTRAINT) {
+            foreach ($this->indexDefinitions($table) as $index) {
+                if ($index->unique) {
+                    $name = $index->name ?? $this->defaultIndexName($table->name, $index);
+                    $columns = implode(", ", array_map($this->name(...), $index->columns));
+                    $constraints[] = "CONSTRAINT " . $this->name($name) . " UNIQUE ({$columns})";
+                }
+            }
+        }
+        foreach ($table->foreignKeys() as $foreignKey) {
+            $constraints[] = $this->compileForeignKey($foreignKey);
+        }
+        return $constraints;
     }
 
     private function compileForeignKey(ForeignKeyDefinition $foreignKey): string
@@ -102,7 +131,7 @@ abstract class AbstractSchemaCompiler implements SchemaCompilerInterface
         $columns = implode(", ", array_map($this->name(...), $foreignKey->columns));
         $referencedColumns = implode(", ", array_map($this->name(...), $foreignKey->referencedColumns));
 
-        return "FOREIGN KEY ({$columns}) REFERENCES " . $this->name($foreignKey->referencedTable) . " ({$referencedColumns})";
+        return "FOREIGN KEY ({$columns}) REFERENCES " . $this->tableName($foreignKey->referencedTable) . " ({$referencedColumns})";
     }
 
     protected function compileColumn(ColumnDefinition $column, bool $creatingTable): string
@@ -141,6 +170,18 @@ abstract class AbstractSchemaCompiler implements SchemaCompilerInterface
         }
 
         $table = $operation->table;
+        $commands = [];
+        foreach ($this->indexDefinitions($table) as $index) {
+            if (!static::UNIQUE_AS_CONSTRAINT || !$index->unique) {
+                $commands[] = $this->compileIndex($table->name, $index);
+            }
+        }
+        return $commands;
+    }
+
+    /** @return IndexDefinition[] */
+    private function indexDefinitions(Table $table): array
+    {
         $indexes = $table->indexes();
 
         foreach ($table->columns() as $column) {
@@ -151,10 +192,7 @@ abstract class AbstractSchemaCompiler implements SchemaCompilerInterface
             }
         }
 
-        return array_map(
-            fn(IndexDefinition $index): Command => $this->compileIndex($table->name, $index),
-            $indexes
-        );
+        return $indexes;
     }
 
     protected function compileIndex(string $table, IndexDefinition $index): Command
@@ -163,7 +201,7 @@ abstract class AbstractSchemaCompiler implements SchemaCompilerInterface
         $unique = $index->unique ? "UNIQUE " : "";
         $columns = implode(", ", array_map(fn(string $column): string => $this->name($column), $index->columns));
 
-        return $this->command("CREATE {$unique}INDEX " . $this->name($name) . " ON " . $this->name($table) . " ({$columns})");
+        return $this->command("CREATE {$unique}INDEX " . $this->name($name) . " ON " . $this->tableName($table) . " ({$columns})");
     }
 
     protected function defaultIndexName(string $table, IndexDefinition $index): string

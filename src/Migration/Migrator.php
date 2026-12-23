@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace Atom\Database\Migration;
 
 use Atom\Database\Connection;
+use Atom\Database\Driver\SqlServerDriver;
 use Atom\Database\Driver\TransactionalSchemaInterface;
 use Atom\Database\Lock\LockManagerInterface;
+use Atom\Database\Migration\Driver\FirebirdMigrationDriver;
 use Atom\Database\Schema\Schema;
 use Atom\Database\Schema\SchemaPlan;
 use RuntimeException;
@@ -107,6 +109,16 @@ final readonly class Migrator
                 return new MigrationRunResult([]);
             }
 
+            // Firebird needs committed table metadata before it can prepare the history insert.
+            if ($history instanceof MigrationRepository
+                && $history->driver() instanceof FirebirdMigrationDriver
+                && !$history->exists()
+            ) {
+                if ($this->connection->pdo()->inTransaction()) {
+                    throw new RuntimeException("Create the Firebird migration history table before starting the outer transaction.");
+                }
+                $history->create();
+            }
             $batch = $history->latestBatch() + 1;
             $migrated = [];
 
@@ -212,6 +224,16 @@ final readonly class Migrator
     /** @param callable(): void $execute */
     private function withSavepoint(callable $execute): void
     {
+        if ($this->connection->driver() instanceof SqlServerDriver) {
+            $this->connection->execute("SAVE TRANSACTION atom_migration");
+            try {
+                $execute();
+            } catch (Throwable $error) {
+                $this->connection->execute("IF XACT_STATE() = 1 ROLLBACK TRANSACTION atom_migration");
+                throw $error;
+            }
+            return;
+        }
         $this->connection->execute("SAVEPOINT atom_migration");
         try {
             $execute();
